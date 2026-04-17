@@ -2,8 +2,8 @@ from setuptools import setup
 import codecs
 import os
 
-VERSION = "0.0.27"
-DESCRIPTION = "Getting indicators based on smart money concepts or ICT"
+VERSION = "0.0.27-prezis-1"
+DESCRIPTION = "Getting indicators based on smart money concepts or ICT (prezis fork: bias-free causal mode)"
 
 # read the contents of the README file
 with codecs.open("README.md", encoding="utf-8") as f:
@@ -33,7 +33,7 @@ setup(
         "blocks",
         "liquidity",
     ],
-    url="https://github.com/joshyattridge/smartmoneyconcepts",
+    url="https://github.com/prezis/smart-money-concepts",
     classifiers=[
         "Development Status :: 1 - Planning",
         "Intended Audience :: Developers",

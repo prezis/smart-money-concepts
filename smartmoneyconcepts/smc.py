@@ -1,3 +1,21 @@
+"""
+smartmoneyconcepts.smc — prezis fork
+
+Attribution
+-----------
+Upstream project: https://github.com/joshyattridge/smart-money-concepts
+This fork adds a bias-free ``causal=True`` mode to ``swing_highs_lows`` and
+``fvg`` to close upstream issue #101 (lookahead leakage in rolling-window
+swing detection). Upstream PR #65 was reverted via PR #73, PR #95 (sackio)
+only shifts outputs post-hoc while still using a centered window, and PR #103
+(atharvajoshi01) was the conceptual basis for the confirm-bars approach used
+here (reimplemented in vectorized form with label idempotence under data
+extension — i.e. ``swings(df[:T])`` is a strict prefix of ``swings(df)``).
+
+Credit to sackio (upstream PR #95) for proposing a ``causal`` keyword and to
+atharvajoshi01 (upstream PR #103) for the confirm-bars pattern. All bugs in
+this fork are mine.
+"""
 from functools import wraps
 import pandas as pd
 import numpy as np
@@ -50,10 +68,10 @@ def apply(decorator):
 
 @apply(inputvalidator(input_="ohlc"))
 class smc:
-    __version__ = "0.0.27"
+    __version__ = "0.0.27-prezis-1"
 
     @classmethod
-    def fvg(cls, ohlc: DataFrame, join_consecutive=False) -> Series:
+    def fvg(cls, ohlc: DataFrame, join_consecutive=False, causal: bool = False) -> Series:
         """
         FVG - Fair Value Gap
         A fair value gap is when the previous high is lower than the next low if the current candle is bullish.
@@ -61,6 +79,11 @@ class smc:
 
         parameters:
         join_consecutive: bool - if there are multiple FVG in a row then they will be merged into one using the highest top and the lowest bottom
+        causal: bool - if True, emit the FVG signal at the bar where it is first
+            knowable (the 3rd bar of the 3-bar pattern) instead of at the middle
+            bar. Guarantees ``fvg(df[:T])`` is a strict prefix of ``fvg(df)`` for
+            all T, eliminating lookahead bias in backtests. Default False for
+            backward compatibility with upstream.
 
         returns:
         FVG = 1 if bullish fair value gap, -1 if bearish fair value gap
@@ -123,6 +146,17 @@ class smc:
 
         mitigated_index = np.where(np.isnan(fvg), np.nan, mitigated_index)
 
+        if causal:
+            # The 3-bar FVG pattern uses shift(-1), so the signal at bar i
+            # depends on bar i+1. Shifting every output forward by 1 bar places
+            # the signal at the earliest bar on which it could truthfully be
+            # known, making the series a strict prefix under data extension.
+            fvg = np.concatenate(([np.nan], fvg[:-1]))
+            top = np.concatenate(([np.nan], top[:-1]))
+            bottom = np.concatenate(([np.nan], bottom[:-1]))
+            mitigated_index_shifted = np.concatenate(([np.nan], mitigated_index[:-1]))
+            mitigated_index = mitigated_index_shifted
+
         return pd.concat(
             [
                 pd.Series(fvg, name="FVG"),
@@ -134,67 +168,153 @@ class smc:
         )
 
     @classmethod
-    def swing_highs_lows(cls, ohlc: DataFrame, swing_length: int = 50) -> Series:
+    def swing_highs_lows(
+        cls,
+        ohlc: DataFrame,
+        swing_length: int = 50,
+        causal: bool = False,
+    ) -> Series:
         """
         Swing Highs and Lows
-        A swing high is when the current high is the highest high out of the swing_length amount of candles before and after.
-        A swing low is when the current low is the lowest low out of the swing_length amount of candles before and after.
+
+        Upstream (``causal=False``, default): A swing high is when the current
+        high is the highest high out of the ``swing_length`` candles before AND
+        after. A swing low is symmetric. This is the original (biased) behaviour
+        — convenient for offline charting, but leaks future information when
+        used in a backtest.
+
+        Causal (``causal=True``): A swing high at bar ``k`` requires
+        ``high[k]`` to be the max of ``high[k - swing_length : k + 1]`` AND
+        every subsequent bar ``k+1 .. k+swing_length`` to have a strictly lower
+        high. The label is emitted at the *confirmation* bar ``k + swing_length``,
+        not at ``k``, so the label at any index ``i`` is a pure function of
+        bars ``0..i``. This guarantees
+        ``swing_highs_lows(df[:T], causal=True)`` is a strict prefix of
+        ``swing_highs_lows(df, causal=True)`` for every ``T`` — no future data
+        leaks into past labels.
 
         parameters:
-        swing_length: int - the amount of candles to look back and forward to determine the swing high or low
+        swing_length: int - the number of bars used for both lookback and,
+            under ``causal=True``, confirmation
+        causal: bool - if True, use the bias-free lookback + confirm-bars
+            detection described above. Default False for backward
+            compatibility with upstream.
 
         returns:
         HighLow = 1 if swing high, -1 if swing low
         Level = the level of the swing high or low
         """
 
-        swing_length *= 2
-        # set the highs to 1 if the current high is the highest high in the last 5 candles and next 5 candles
-        swing_highs_lows = np.where(
-            ohlc["high"]
-            == ohlc["high"].shift(-(swing_length // 2)).rolling(swing_length).max(),
-            1,
-            np.where(
-                ohlc["low"]
-                == ohlc["low"].shift(-(swing_length // 2)).rolling(swing_length).min(),
-                -1,
-                np.nan,
-            ),
-        )
+        if causal:
+            highs = ohlc["high"].to_numpy()
+            lows = ohlc["low"].to_numpy()
+            n = len(ohlc)
 
-        while True:
-            positions = np.where(~np.isnan(swing_highs_lows))[0]
+            swing_highs_lows = np.full(n, np.nan)
+            window = swing_length  # lookback == confirm
 
-            if len(positions) < 2:
-                break
+            if n > 2 * window:
+                # Vectorised lookback-only rolling max/min over [k-window .. k]
+                high_s = pd.Series(highs)
+                low_s = pd.Series(lows)
+                lookback_max = high_s.rolling(window + 1, min_periods=window + 1).max().to_numpy()
+                lookback_min = low_s.rolling(window + 1, min_periods=window + 1).min().to_numpy()
 
-            current = swing_highs_lows[positions[:-1]]
-            next = swing_highs_lows[positions[1:]]
+                # Forward max/min over (k .. k+window]
+                fwd_max = np.full(n, np.nan)
+                fwd_min = np.full(n, np.nan)
+                for k in range(n - window):
+                    fwd_max[k] = highs[k + 1 : k + window + 1].max()
+                    fwd_min[k] = lows[k + 1 : k + window + 1].min()
 
-            highs = ohlc["high"].iloc[positions[:-1]].values
-            lows = ohlc["low"].iloc[positions[:-1]].values
+                # Candidate bar k is a swing high iff high[k] is the lookback
+                # max AND strictly greater than every high in the confirm
+                # window. Label is emitted at confirmation bar k + window.
+                is_swing_high = (
+                    (highs == lookback_max)
+                    & (~np.isnan(fwd_max))
+                    & (highs > fwd_max)
+                )
+                is_swing_low = (
+                    (lows == lookback_min)
+                    & (~np.isnan(fwd_min))
+                    & (lows < fwd_min)
+                )
 
-            next_highs = ohlc["high"].iloc[positions[1:]].values
-            next_lows = ohlc["low"].iloc[positions[1:]].values
+                for k in np.where(is_swing_high)[0]:
+                    conf = k + window
+                    if conf < n and np.isnan(swing_highs_lows[conf]):
+                        swing_highs_lows[conf] = 1
+                for k in np.where(is_swing_low)[0]:
+                    conf = k + window
+                    if conf < n and np.isnan(swing_highs_lows[conf]):
+                        swing_highs_lows[conf] = -1
+        else:
+            # Upstream (biased) centered-window behaviour — preserved verbatim
+            # for backward compatibility.
+            swing_length_doubled = swing_length * 2
+            swing_highs_lows = np.where(
+                ohlc["high"]
+                == ohlc["high"]
+                .shift(-(swing_length_doubled // 2))
+                .rolling(swing_length_doubled)
+                .max(),
+                1,
+                np.where(
+                    ohlc["low"]
+                    == ohlc["low"]
+                    .shift(-(swing_length_doubled // 2))
+                    .rolling(swing_length_doubled)
+                    .min(),
+                    -1,
+                    np.nan,
+                ),
+            )
 
-            index_to_remove = np.zeros(len(positions), dtype=bool)
+        # Dedup consecutive same-direction swings. Under ``causal=True`` this
+        # is skipped because the iterative dedup can delete a label in a
+        # partial series that survives when the series is extended (removal of
+        # a later same-direction swing can change who gets dropped upstream),
+        # which would violate the prefix invariant we rely on for bias-free
+        # backtests. Consumers who want dedup can apply it themselves.
+        if not causal:
+            while True:
+                positions = np.where(~np.isnan(swing_highs_lows))[0]
 
-            consecutive_highs = (current == 1) & (next == 1)
-            index_to_remove[:-1] |= consecutive_highs & (highs < next_highs)
-            index_to_remove[1:] |= consecutive_highs & (highs >= next_highs)
+                if len(positions) < 2:
+                    break
 
-            consecutive_lows = (current == -1) & (next == -1)
-            index_to_remove[:-1] |= consecutive_lows & (lows > next_lows)
-            index_to_remove[1:] |= consecutive_lows & (lows <= next_lows)
+                current = swing_highs_lows[positions[:-1]]
+                next = swing_highs_lows[positions[1:]]
 
-            if not index_to_remove.any():
-                break
+                highs = ohlc["high"].iloc[positions[:-1]].values
+                lows = ohlc["low"].iloc[positions[:-1]].values
 
-            swing_highs_lows[positions[index_to_remove]] = np.nan
+                next_highs = ohlc["high"].iloc[positions[1:]].values
+                next_lows = ohlc["low"].iloc[positions[1:]].values
+
+                index_to_remove = np.zeros(len(positions), dtype=bool)
+
+                consecutive_highs = (current == 1) & (next == 1)
+                index_to_remove[:-1] |= consecutive_highs & (highs < next_highs)
+                index_to_remove[1:] |= consecutive_highs & (highs >= next_highs)
+
+                consecutive_lows = (current == -1) & (next == -1)
+                index_to_remove[:-1] |= consecutive_lows & (lows > next_lows)
+                index_to_remove[1:] |= consecutive_lows & (lows <= next_lows)
+
+                if not index_to_remove.any():
+                    break
+
+                swing_highs_lows[positions[index_to_remove]] = np.nan
 
         positions = np.where(~np.isnan(swing_highs_lows))[0]
 
-        if len(positions) > 0:
+        if not causal and len(positions) > 0:
+            # Upstream behaviour: plant a synthetic opposite-direction swing at
+            # index 0 and index -1. Disabled under ``causal=True`` because it
+            # would violate the prefix invariant — the label at the final bar
+            # would change as data is extended.
             if swing_highs_lows[positions[0]] == 1:
                 swing_highs_lows[0] = -1
             if swing_highs_lows[positions[0]] == -1:
